@@ -1,0 +1,32 @@
+﻿namespace Decompiler.Lifting;
+
+public sealed class LiftState
+{
+    public string? PicReg { get; set; }
+    public uint PicBase { get; set; }
+    public Dictionary<string, uint> PicBases { get; } = new(StringComparer.Ordinal);
+    public int EspOffset { get; set; }
+    public Dictionary<string, string> Regs { get; private set; } = new();
+    public Dictionary<int, string> Stack { get; } = new();
+    public List<string> Pushes { get; } = [];
+    public (int Idx, string A, string B, string Kind)? Cmp { get; set; }
+    public int RetN { get; set; }
+    public bool SkipPop { get; set; }
+    public Dictionary<int, string> ArgMap { get; init; } = new();
+    public bool IsVoid { get; init; }
+    public bool HasFramePointer { get; init; }
+    public Dictionary<string, int> ExprTypes { get; init; } = new();
+
+    public void Reset()
+    {
+        var keep = new HashSet<string>(ArgMap.Values);
+        Dictionary<string, string> newRegs = [];
+        foreach (var kv in Regs.Where(kv => kv.Key is "edi" or "esi" or "ebx" or "ebp" && keep.Contains(kv.Value)))
+            newRegs[kv.Key] = kv.Value;
+
+        Regs = newRegs;
+        Stack.Clear();
+        Pushes.Clear();
+        Cmp = null;
+    }
+}
