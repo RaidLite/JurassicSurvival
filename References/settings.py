@@ -27,6 +27,7 @@ versions = dict(
     V188=_create_version(188, True),
     V189=_create_version(189, True),
     V190=_create_version(190, True),
+    V191=_create_version(191, True),
     V130J=_create_version(130, False),
     V170J=_create_version(170, False),
     V172J=_create_version(172, False),
@@ -47,13 +48,14 @@ versions = dict(
     V187J=_create_version(187, False),
     V188J=_create_version(188, False),
     V189J=_create_version(189, False),
-    V190J=_create_version(190, False)
+    V190J=_create_version(190, False),
+    V191J=_create_version(191, False)
 )
 
-latest_dat = versions['V190']
-previous_dat = versions['V189']
-latest_json = versions['V190J']
-previous_json = versions['V189J']
+latest_dat = versions['V191']
+previous_dat = versions['V190']
+latest_json = versions['V191J']
+previous_json = versions['V190J']
 dat_path = Path('dat')
 json_path = Path('json')
 
