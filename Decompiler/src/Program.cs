@@ -152,7 +152,6 @@ internal static class Program
     public static readonly Regex TypeChainRegex = new(@"\b((?:[A-Za-z_]\w*\.)+)([A-Za-z_]\w*)", Compiled);
     public static readonly Regex GenericArityRegex = new(@"`\d+", Compiled);
     private static readonly Regex StackRegex = new(@"^\[esp(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?]$", Compiled);
-    private static readonly Regex BackingFieldRegex = new("^<(.+)>k__BackingField$", Compiled);
     private static readonly Regex SanitizeRegex = new(@"[<>:\""/\\|?*\x00-\x1f`]", Compiled);
     private static readonly Regex NewObjRegex = new(@"^(r\d+) = il2cpp_codegen_object_new\((.+)\);$", Compiled);
     private static readonly Regex ReturnAssignRegex = new(@"^(\s*)(r\d+) = (.*)$", Compiled);
@@ -387,7 +386,8 @@ internal static class Program
 
         Dictionary<uint, string> vaNames = [];
         var gmtOff = elf.VaToOffset(gmtPtr);
-        if (gmtOff.HasValue)
+        if (!gmtOff.HasValue) return (specNames, vaNames);
+        {
             for (var i = 0; i < gmtCnt; i++)
             {
                 var off = gmtOff.Value + i * 12;
@@ -397,6 +397,7 @@ internal static class Program
                 var va = genPtrs[mIdx];
                 if (va != 0) vaNames.TryAdd(va, sName);
             }
+        }
 
         return (specNames, vaNames);
 
@@ -613,8 +614,7 @@ internal static class Program
             foreach (var f in ctx.Meta.GetFieldsOfType(td.Index))
                 if (ctx.FieldOffsets.TryGetValue(f.Index, out var off) && off >= 8 && !result.ContainsKey(off))
                 {
-                    var clean = BackingFieldRegex.Replace(f.Name, "$1");
-                    result[off] = (clean, f.TypeIndex);
+                    result[off] = (f.Name, f.TypeIndex);
                 }
             td = td.ParentIndex >= 0 ? ctx.Meta.GetTypeByTypeIndex(td.ParentIndex) : null;
         }
@@ -817,9 +817,9 @@ internal static class Program
 
             if (s.StartsWith("if ([edx + ") && s.Contains("*8]")) continue;
             if (s.StartsWith("if ([") && s.Contains("*8] == ")) continue;
-            if (s.StartsWith("il2cpp_type_init(")) continue;
-            if (s.StartsWith("il2cpp_interface_lookup(")) continue;
-            if (s.StartsWith("il2cpp_interface_method_lookup(")) continue;
+            if (s.Contains("il2cpp_type_init(")) continue;
+            if (s.Contains("il2cpp_interface_lookup(")) continue;
+            if (s.Contains("il2cpp_interface_method_lookup(")) continue;
             if (s.StartsWith("sub_01FFF7C0(")) continue;
             if (s.StartsWith("sub_01117CF0(")) continue;
             if (s.Contains("il2cpp_get_generic_virtual_method(")) continue;
@@ -914,11 +914,44 @@ internal static class Program
             while (cleaned.Count > 0 && cleaned[^1].Trim() == "return;")
                 cleaned.RemoveAt(cleaned.Count - 1);
 
+        HashSet<string> usedBeforeDead = [];
+        foreach (Match gm in GotoLocRegex.Matches(string.Join("\n", cleaned))) usedBeforeDead.Add(gm.Groups[1].Value);
+        cleaned.RemoveAll(l =>
+        {
+            var t = l.Trim();
+            return t.StartsWith("loc_", Ordinal) && t.EndsWith(':') && !usedBeforeDead.Contains(t[..^1]);
+        });
+
+        for (var i = cleaned.Count - 3; i >= 0; i--)
+        {
+            if (i + 2 >= cleaned.Count) continue;
+            var a = cleaned[i].Trim();
+            var b = cleaned[i + 1].Trim();
+            var c = cleaned[i + 2].Trim();
+            if (IsMatch(a, @"^if \((?:di|si|dx|bp|cx|ax) == 0\) goto loc_\d+;$") &&
+                b.StartsWith("loc_", Ordinal) && b.EndsWith(':') &&
+                c.EndsWith($"goto {b[..^1]};", Ordinal))
+                cleaned.RemoveRange(i, 3);
+        }
+
+        
+        var dead = false;
+        cleaned.RemoveAll(l =>
+        {
+            var t = l.Trim();
+            if (t.StartsWith("loc_", Ordinal) && t.EndsWith(':')) { dead = false; return false; }
+            if (dead) return true;
+            if ((t.StartsWith("return", Ordinal) && t.EndsWith(';')) || IsMatch(t, @"^goto loc_\d+;$"))
+                dead = true;
+            return false;
+        });
+        
         HashSet<string> usedLocs = [];
         foreach (Match gm in GotoLocRegex.Matches(string.Join("\n", cleaned))) usedLocs.Add(gm.Groups[1].Value);
 
         var thisFieldMap = BuildFieldMap(ctx, td);
 
+        List<string> bodyLines = [];
         foreach (var ln in cleaned)
         {
             var trimmed = ln.Trim();
@@ -929,13 +962,7 @@ internal static class Program
             replaced = BaseCtorRegex.Replace(replaced, "$1base();");
             replaced = Replace(replaced, @"\bil2cpp_codegen_object_new\(\[([^\]]+)\]\)", "new $1()");
             replaced = Replace(replaced, @"\[esp \+ 0x([0-9a-fA-F]+)\]", "local_$1");
-            replaced = Replace(replaced,
-                @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\(\1(?:,\s*(.*?))?,\s*\[\[\1\] \+ 0x[0-9a-fA-F]+\]\);",
-                match => match.Groups[3].Success
-                    ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
-                    : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
             replaced = Replace(replaced, @"\(\*\[\w+ \+ \w+\*8 \+ 0x([0-9a-fA-F]+)\]\)\((.*)\);", "icall_$1($2);");
-
             replaced = Replace(replaced, @"\bthis \+ 0x([0-9a-fA-F]+)\b", match =>
             {
                 var off = Convert.ToInt32(match.Groups[1].Value, 16);
@@ -945,6 +972,18 @@ internal static class Program
             for (var pass = 0; pass < 3; pass++)
                 replaced = Replace(replaced, @"\[([^\[\]]+) \+ 0x([0-9a-fA-F]+)\]", "$1.field_$2");
 
+            replaced = Replace(replaced,
+                @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\(\1(?:,\s*(.*?))?,\s*\[\[\1\] \+ 0x[0-9a-fA-F]+\]\);",
+                match => match.Groups[3].Success
+                    ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
+                    : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
+            replaced = Replace(replaced,
+                @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\((?:\1(?:,\s*([^)]*))?)?\);",
+                match => match.Groups[3].Success && match.Groups[3].Value.Length > 0
+                    ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
+                    : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
+
+            
             replaced = Replace(replaced, @",\s*\[[A-Za-z_<>][\w\.<>, ]*::[A-Za-z_\.]\w*\([^\]]*\)\](?=\))", string.Empty);
             replaced = Replace(replaced, @"\[(""[^""]*"")\]", "$1");
             replaced = Replace(replaced, @"\bnew \[([A-Za-z_<>\w., ]+)\]\(", "new $1(");
@@ -954,12 +993,12 @@ internal static class Program
             replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*Object\.op_Equality\(([^,]+),\s*([^)]+)\)", "($1 == $2)");
             replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*String\.Concat\(([^,]+),\s*([^)]+)\)", "$1 + $2");
             replaced = Replace(replaced, $@"\b{Escape(clsName)}\.(\w+)\(this(?:,\s*)?", "this.$1(");
-            replaced = Replace(replaced, @"\bnew ([A-Za-z_][\w<>, ]*)\(\[[^\]]+::\.ctor\(\)\]\)", "new $1()");
+            replaced = Replace(replaced, @"\bnew ([A-Za-z_][\w<>, .]*)\((?:\[[^\]]+::\.ctor\(\)\]|[A-Za-z_][\w<>, .]*::\.ctor\(\))\)", "new $1()");
             replaced = Replace(replaced, @"\[([A-Za-z_<>][\w<>, .]*::[A-Za-z_<>\.]\w*\([^\]]*\))\]", "$1");
-            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_Item\(([^,]+),\s*([^)]+)\)", "$1[$2]");
-            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*set_Item\(([^,]+),\s*([^,]+),\s*([^)]+)\);", "$1[$2] = $3;");
+            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_Item\(([^,]+),\s*([^,)]+)(?:,\s*[^)]+)?\)", "$1[$2]");
+            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*set_Item\(([^,]+),\s*([^,]+),\s*([^,)]+)(?:,\s*[^)]+)?\);", "$1[$2] = $3;");
             replaced = Replace(replaced, @"\b((?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)+)get_(\w+)\(\)", "$1$2");
-            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_(\w+)\(([^,)]+)\)", "$2.$1");
+            replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_(\w+)\(([^,)]+)(?:,\s*[^)]+)?\)", "$2.$1");
             replaced = Replace(replaced, @"\b((?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)+)set_(\w+)\(([^,)]+)\);", "$1$2 = $3;");
             replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*set_(\w+)\(([^,]+),\s*([^)]+)\);", "$2.$1 = $3;");
             replaced = Replace(replaced, @"(?<=[=<>!,\(]\s*)0x([0-9a-fA-F]{1,2})(?=[\s;,\)])", match => Convert.ToInt32(match.Groups[1].Value, 16).ToString(CultureInfo.InvariantCulture));
@@ -974,10 +1013,10 @@ internal static class Program
                 return float.IsFinite(fv) ? $"this.{fName} = {fv.ToString("G7", CultureInfo.InvariantCulture)}f;" : match.Value;
             });
 
-            var pad = replaced.EndsWith(':') && !replaced.StartsWith(' ') ? ind : ind + "    ";
-            result.Add(pad + imp.Shorten(replaced.TrimStart()));
+            bodyLines.Add(imp.Shorten(replaced.TrimStart()));
         }
 
+        result.AddRange(CfgStructurizer.Structurize(bodyLines, ind + "    "));
         result.Add($"{ind}}}");
         return result;
     }

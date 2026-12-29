@@ -79,7 +79,8 @@ public sealed class BodyLifter(DumpContext ctx)
         if (reg == "esp")
         {
             if (st.Stack.TryGetValue(disp, out var stackVal)) return stackVal;
-            var entryDisp = disp - st.EspOffset;
+            if (st.Locals.TryGetValue(disp + st.EspOffset, out var locVal)) return locVal;
+            var entryDisp = disp + st.EspOffset;
             if (entryDisp >= 4 && st.ArgMap.TryGetValue(entryDisp, out var espArg)) return espArg;
         }
         else if (st.HasFramePointer && reg is "ebp" or "ebp_old" && disp >= 8 && st.ArgMap.TryGetValue(disp - 4, out var ebpArg))
@@ -260,20 +261,24 @@ public sealed class BodyLifter(DumpContext ctx)
                     if (slot.HasValue)
                     {
                         st.Stack[slot.Value] = val;
+                        var key = slot.Value + st.EspOffset;
+                        if (st.ExprTypes.ContainsKey(val) || st.ArgMap.ContainsValue(val))
+                            st.Locals[key] = val;
+                        else
+                            st.Locals.Remove(key);
                     }
                     else if (dst.Contains('['))
                     {
-                        if (val == "1" && dst.StartsWith("byte ptr ", StringComparison.OrdinalIgnoreCase) && ctx.BssEnd > ctx.BssStart)
+                        if (val != "1" || !dst.StartsWith("byte ptr ", StringComparison.OrdinalIgnoreCase) ||
+                            ctx.BssEnd <= ctx.BssStart) return $"{Describe(st, dst)} = {val};";
+                        var memClean = MemPrefixRegex.Replace(dst, string.Empty);
+                        foreach (var (pReg, pBase) in st.PicBases)
                         {
-                            var memClean = MemPrefixRegex.Replace(dst, string.Empty);
-                            foreach (var (pReg, pBase) in st.PicBases)
-                            {
-                                var pDisp = ParsePicDisp(memClean, pReg);
-                                if (!pDisp.HasValue) continue;
-                                var flagVa = unchecked((uint)(pBase + pDisp.Value));
-                                if (flagVa >= ctx.BssStart && flagVa < ctx.BssEnd)
-                                    return string.Empty;
-                            }
+                            var pDisp = ParsePicDisp(memClean, pReg);
+                            if (!pDisp.HasValue) continue;
+                            var flagVa = unchecked((uint)(pBase + pDisp.Value));
+                            if (flagVa >= ctx.BssStart && flagVa < ctx.BssEnd)
+                                return string.Empty;
                         }
                         return $"{Describe(st, dst)} = {val};";
                     }

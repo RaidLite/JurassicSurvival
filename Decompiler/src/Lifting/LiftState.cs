@@ -8,6 +8,7 @@ public sealed class LiftState
     public int EspOffset { get; set; }
     public Dictionary<string, string> Regs { get; private set; } = new();
     public Dictionary<int, string> Stack { get; } = new();
+    public Dictionary<int, string> Locals { get; } = new();
     public List<string> Pushes { get; } = [];
     public (int Idx, string A, string B, string Kind)? Cmp { get; set; }
     public int RetN { get; set; }
