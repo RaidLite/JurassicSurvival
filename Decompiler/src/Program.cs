@@ -763,6 +763,11 @@ internal static class Program
                 skip = 2;
                 continue;
             }
+            
+            if (s.Contains("+ 0xb2]") || s.Contains("+ 0xaa]"))
+            {
+                continue;
+            }
 
             if (i + 1 < lines.Count && (s.Contains("+ 0x60]") || s.Contains("+ 0x5c]")) &&
                 lines[i + 1].Contains("il2cpp_runtime_class_init("))
@@ -871,17 +876,8 @@ internal static class Program
         }
 
         cleaned = merged;
-        var fullText = string.Join("\n", cleaned);
-        for (var i = 0; i < cleaned.Count; i++)
-        {
-            var mR = ReturnAssignRegex.Match(cleaned[i]);
-            if (!mR.Success) continue;
-            var rVar = mR.Groups[2].Value;
-            if (Matches(fullText, $@"\b{Escape(rVar)}\b").Count == 1)
-                cleaned[i] = mR.Groups[1].Value + mR.Groups[3].Value;
-        }
-
         HashSet<string> nreLocs = [];
+        
         for (var i = 0; i < cleaned.Count - 1; i++)
         {
             var t = cleaned[i].Trim();
@@ -962,6 +958,8 @@ internal static class Program
             replaced = Replace(replaced, @"<([^>]+)>k__BackingField", "$1");
             replaced = BaseCtorRegex.Replace(replaced, "$1base();");
             replaced = Replace(replaced, @"\bil2cpp_codegen_object_new\(\[([^\]]+)\]\)", "new $1()");
+            replaced = Replace(replaced, @"\bil2cpp_array_new_specific\(\[([^\]]+)\],\s*([^)]+)\)", "new $1[$2]");
+
             replaced = Replace(replaced, @"\[esp \+ 0x([0-9a-fA-F]+)\]", "local_$1");
             replaced = Replace(replaced, @"\(\*\[\w+ \+ \w+\*8 \+ 0x([0-9a-fA-F]+)\]\)\((.*)\);", "icall_$1($2);");
             replaced = Replace(replaced, @"\bthis \+ 0x([0-9a-fA-F]+)\b", match =>
@@ -973,8 +971,8 @@ internal static class Program
             for (var pass = 0; pass < 3; pass++)
                 replaced = Replace(replaced, @"\[([^\[\]]+) \+ 0x([0-9a-fA-F]+)\]", "$1.field_$2");
 
+            replaced = Replace(replaced, @"\[([A-Za-z_][\w\.]*\.field_[0-9a-fA-F]+)\]", "$1");
             replaced = Replace(replaced, @"\[\[\[([^\]]+)\] \+ 0x50\]\]", "$1.static_fields");
-            replaced = replaced.Replace($"{clsName}.static_fields", $"{clsName}.Factory", Ordinal);
             replaced = Replace(replaced,
                 @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\(\1(?:,\s*(.*?))?,\s*\[\[\1\] \+ 0x[0-9a-fA-F]+\]\);",
                 match => match.Groups[3].Success
@@ -999,7 +997,8 @@ internal static class Program
             replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*String\.op_Equality\(([^,]+),\s*([^)]+)\)", "($1 == $2)");
             replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*Object\.op_Inequality\(([^,]+),\s*([^)]+)\)", "($1 != $2)");
             replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*Object\.op_Equality\(([^,]+),\s*([^)]+)\)", "($1 == $2)");
-            replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*String\.Concat\(([^,]+),\s*([^)]+)\)", "$1 + $2");
+            replaced = Replace(replaced, @"(?:[A-Za-z_]\w*\.)*String\.Concat\(([^,]+),\s*([^,)]+)\)", "$1 + $2");
+
             replaced = Replace(replaced, $@"\b{Escape(clsName)}\.(\w+)\(this(?:,\s*)?", "this.$1(");
             replaced = Replace(replaced, @"\bnew ([A-Za-z_][\w<>, .]*)\((?:\[[^\]]+::\.ctor\(\)\]|[A-Za-z_][\w<>, .]*::\.ctor\(\))\)", "new $1()");
             replaced = Replace(replaced, @"\[([A-Za-z_<>][\w<>, .]*::[A-Za-z_<>\.]\w*\([^\]]*\))\]", "$1");
@@ -1011,7 +1010,7 @@ internal static class Program
             replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_(\w+)\(([^,)]+)(?:,\s*[^)]+)?\)", "$2.$1");
             replaced = Replace(replaced, @"\b((?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)+)set_(\w+)\(([^,)]+)\);", "$1$2 = $3;");
             replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*set_(\w+)\(([^,]+),\s*([^)]+)\);", "$2.$1 = $3;");
-            replaced = Replace(replaced, @"(?<=[=<>!,\(]\s*)0x([0-9a-fA-F]{1,2})(?=[\s;,\)])", match => Convert.ToInt32(match.Groups[1].Value, 16).ToString(CultureInfo.InvariantCulture));
+            replaced = Replace(replaced, @"(?<=[=<>!,\(]\s*)0x([0-9a-fA-F]{1,4})(?=[\s;,\)])", match => Convert.ToInt32(match.Groups[1].Value, 16).ToString(CultureInfo.InvariantCulture));
             replaced = Replace(replaced, @"\bthis\.(\w+)\s*=\s*(0x[0-9a-fA-F]{8});", match =>
             {
                 var fName = match.Groups[1].Value;

@@ -39,6 +39,49 @@ public sealed class BodyLifter(DumpContext ctx)
 
         return null;
     }
+    
+    private string? ResolvePicFloat(LiftState st, string op, string mem)
+    {
+        if (st.PicBases.Count == 0 && st.PicReg != null)
+            st.PicBases[st.PicReg] = st.PicBase;
+
+        var isDouble = op.StartsWith("qword ptr ", StringComparison.OrdinalIgnoreCase);
+        var isFloat = op.StartsWith("dword ptr ", StringComparison.OrdinalIgnoreCase);
+        if (!isDouble && !isFloat &&
+            !(op.Contains("[ebx", StringComparison.OrdinalIgnoreCase) && (op.Contains(" - 0x") || op.Contains(" + 0x"))))
+            return null;
+
+        foreach (var (reg, pBase) in st.PicBases)
+        {
+            var disp = ParsePicDisp(mem, reg);
+            if (!disp.HasValue) continue;
+
+            var va = unchecked((uint)(pBase + disp.Value));
+            if (ctx.Elf.Sections.TryGetValue(".rodata", out var ro) &&
+                (va < ro.Addr || va >= ro.Addr + ro.Size))
+                continue;
+
+            if (isDouble)
+            {
+                var off = ctx.Elf.VaToOffset(va);
+                if (!off.HasValue || off.Value + 8 > ctx.Elf.Data.Length) continue;
+                var dv = BitConverter.ToDouble(ctx.Elf.Data, off.Value);
+                if (double.IsFinite(dv))
+                    return dv.ToString("G10", CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                var raw = ctx.Elf.ReadU32(va);
+                if (!raw.HasValue) continue;
+                var fv = BitConverter.UInt32BitsToSingle(raw.Value);
+                if (float.IsFinite(fv))
+                    return fv.ToString("G7", CultureInfo.InvariantCulture) + "f";
+            }
+        }
+
+        return null;
+    }
+
 
     private string Describe(LiftState st, string op)
     {
@@ -59,7 +102,8 @@ public sealed class BodyLifter(DumpContext ctx)
 
         var picName = ResolvePicSlot(st, mem);
         if (picName != null) return picName;
-
+        var picFloat = ResolvePicFloat(st, op, mem);
+        if (picFloat != null) return picFloat;
         var absMatch = AbsMemRegex.Match(mem);
         if (absMatch.Success)
         {
@@ -129,7 +173,8 @@ public sealed class BodyLifter(DumpContext ctx)
             else if (ctx.PltNames.TryGetValue(target.Value, out var pn)) raw = pn;
 
             name = raw != null ? PrettyCallee(raw) : $"sub_{target.Value:X8}";
-            isVoid = (lookupVa.HasValue && ctx.VoidVas.Contains(lookupVa.Value)) || ctx.VoidVas.Contains(target.Value);
+            isVoid = name.EndsWith(".ctor") || (lookupVa.HasValue && ctx.VoidVas.Contains(lookupVa.Value)) || ctx.VoidVas.Contains(target.Value);
+
         }
         else
         {
@@ -158,8 +203,12 @@ public sealed class BodyLifter(DumpContext ctx)
         Kill(st, "eax");
         Kill(st, "ecx");
         Kill(st, "edx");
+        for (var k = 0; k < 0x20; k += 4)
+            st.Stack.Remove(k);
+        
+        if (name != "il2cpp_runtime_class_init" && name != "il2cpp_codegen_initialize_method")
+            st.Floats.KillCallerSaved();
 
-        st.Stack.Clear();
         st.Cmp = null;
 
         var call = $"{name}({args})";
@@ -170,7 +219,16 @@ public sealed class BodyLifter(DumpContext ctx)
         st.Regs["eax"] = ret;
 
         if (lookupVa.HasValue && ctx.RetTypes.TryGetValue(lookupVa.Value, out var retTi))
+        {
             st.ExprTypes[ret] = retTi;
+            var rtName = ctx.Meta.ResolveTypeName(retTi);
+            if (rtName is "float" or "double" or "System.Single" or "System.Double")
+            {
+                st.Floats.PushFpu(ret);
+                st.Floats.Xmm["xmm0"] = ret;
+            }
+        }
+
         else if (name == "il2cpp_codegen_object_new" && rawArgs.Count > 0)
         {
             var cleanType = rawArgs[0].Replace("TypeInfo(", "").TrimEnd(')');
@@ -214,7 +272,7 @@ public sealed class BodyLifter(DumpContext ctx)
                 return string.Empty;
             case "ret":
             {
-                var val = st.IsVoid ? null : st.Regs.GetValueOrDefault("eax");
+                var val = st.IsVoid ? null : (st.Floats.FpuStack.Count > 0 ? st.Floats.PeekFpu() : st.Regs.GetValueOrDefault("eax"));
                 var text = val != null ? $"return {val};" : "return;";
                 st.Reset();
                 return text;
@@ -228,6 +286,15 @@ public sealed class BodyLifter(DumpContext ctx)
         }
 
         if (CondOps.ContainsKey(mn) || mn == "js" || mn == "jns") return LiftCond(st, idx, mn, opStr);
+        if (st.Floats.TryStep(
+                st, idx, mn, opStr,
+                op => Describe(st, op),
+                StackSlot,
+                (r, v) => Assign(st, r, v),
+                r => Kill(st, r),
+                out var floatEmitted))
+            return floatEmitted;
+
         if (mn.StartsWith('j') || mn.StartsWith("loop") || mn.StartsWith('f') || NoWrite.Contains(mn))
             return string.Empty;
 
@@ -239,6 +306,10 @@ public sealed class BodyLifter(DumpContext ctx)
             st.EspOffset += mn == "sub" ? -(int)spImm : (int)spImm;
             return string.Empty;
         }
+        
+        if (dst == "esp" && mn == "and")
+            return string.Empty;
+
 
         switch (mn)
         {
@@ -254,7 +325,13 @@ public sealed class BodyLifter(DumpContext ctx)
                     Assign(st, dst, val);
                 }
                 else if (baseReg != null)
-                    Kill(st, dst);
+                {
+                    if (dst is "al" or "cl" or "dl" or "bl" && (val is "0" or "1" || st.ArgMap.ContainsValue(val)))
+                        Assign(st, baseReg, val);
+                    else
+                        Kill(st, dst);
+                }
+
                 else
                 {
                     var slot = StackSlot(dst);
@@ -263,14 +340,10 @@ public sealed class BodyLifter(DumpContext ctx)
                         st.Stack[slot.Value] = val;
                         var key = slot.Value + st.EspOffset;
                         var isUnresolvedStack = val.StartsWith("[esp", StringComparison.Ordinal);
-                        var keepLocal = st.ExprTypes.ContainsKey(val)
-                                        || st.ArgMap.ContainsValue(val)
-                                        || (val.Length > 0 && !isUnresolvedStack && val != "?" && !RegAliases.ContainsKey(val));
-
+                        var keepLocal = val.Length > 0 && !isUnresolvedStack && val != "?";
                         if (keepLocal)
                             st.Locals[key] = val;
-                        else
-                            st.Locals.Remove(key);
+
 
                     }
                     else if (dst.Contains('['))
@@ -313,6 +386,15 @@ public sealed class BodyLifter(DumpContext ctx)
                 }
                 return string.Empty;
             }
+
+            case "movzx" when baseReg == dst:
+            case "movsx" when baseReg == dst:
+                var zVal = Describe(st, src);
+                if (!RegAliases.ContainsKey(zVal))
+                    Assign(st, dst, zVal);
+                else
+                    Kill(st, dst);
+                return string.Empty;
 
             case "xor" when baseReg == dst && dst == src:
                 Assign(st, dst, "0");

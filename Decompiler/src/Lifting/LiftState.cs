@@ -17,7 +17,8 @@ public sealed class LiftState
     public bool IsVoid { get; init; }
     public bool HasFramePointer { get; init; }
     public Dictionary<string, int> ExprTypes { get; init; } = new();
-
+    public FloatRegTracker Floats { get; } = new();
+    
     public void Reset()
     {
         Dictionary<string, string> newRegs = [];
@@ -28,5 +29,6 @@ public sealed class LiftState
         Stack.Clear();
         Pushes.Clear();
         Cmp = null;
+        Floats.FpuStack.Clear();
     }
 }
