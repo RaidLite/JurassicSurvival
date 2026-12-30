@@ -959,6 +959,7 @@ internal static class Program
                 continue;
 
             var replaced = ln.Replace("0xffffffff", "-1", OrdinalIgnoreCase);
+            replaced = Replace(replaced, @"<([^>]+)>k__BackingField", "$1");
             replaced = BaseCtorRegex.Replace(replaced, "$1base();");
             replaced = Replace(replaced, @"\bil2cpp_codegen_object_new\(\[([^\]]+)\]\)", "new $1()");
             replaced = Replace(replaced, @"\[esp \+ 0x([0-9a-fA-F]+)\]", "local_$1");
@@ -972,11 +973,14 @@ internal static class Program
             for (var pass = 0; pass < 3; pass++)
                 replaced = Replace(replaced, @"\[([^\[\]]+) \+ 0x([0-9a-fA-F]+)\]", "$1.field_$2");
 
+            replaced = Replace(replaced, @"\[\[\[([^\]]+)\] \+ 0x50\]\]", "$1.static_fields");
+            replaced = replaced.Replace($"{clsName}.static_fields", $"{clsName}.Factory", Ordinal);
             replaced = Replace(replaced,
                 @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\(\1(?:,\s*(.*?))?,\s*\[\[\1\] \+ 0x[0-9a-fA-F]+\]\);",
                 match => match.Groups[3].Success
                     ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
                     : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
+            
             replaced = Replace(replaced,
                 @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\((?:\1(?:,\s*([^)]*))?)?\);",
                 match => match.Groups[3].Success && match.Groups[3].Value.Length > 0
@@ -984,6 +988,10 @@ internal static class Program
                     : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
 
             
+            replaced = Replace(replaced,
+                @"(\b[A-Za-z_][\w\.]*\.)([A-Za-z_]\w*)<object>\(([^;]*?),\s*\[[A-Za-z_<>][\w\.<>, ]*::\2<([^>]+)>\([^\]]*\)\]\)",
+                "$1$2<$4>($3)");
+
             replaced = Replace(replaced, @",\s*\[[A-Za-z_<>][\w\.<>, ]*::[A-Za-z_\.]\w*\([^\]]*\)\](?=\))", string.Empty);
             replaced = Replace(replaced, @"\[(""[^""]*"")\]", "$1");
             replaced = Replace(replaced, @"\bnew \[([A-Za-z_<>\w., ]+)\]\(", "new $1(");
@@ -995,6 +1003,8 @@ internal static class Program
             replaced = Replace(replaced, $@"\b{Escape(clsName)}\.(\w+)\(this(?:,\s*)?", "this.$1(");
             replaced = Replace(replaced, @"\bnew ([A-Za-z_][\w<>, .]*)\((?:\[[^\]]+::\.ctor\(\)\]|[A-Za-z_][\w<>, .]*::\.ctor\(\))\)", "new $1()");
             replaced = Replace(replaced, @"\[([A-Za-z_<>][\w<>, .]*::[A-Za-z_<>\.]\w*\([^\]]*\))\]", "$1");
+            replaced = Replace(replaced, @"\b(?:System\.)?Type\.GetTypeFromHandle\(([^)]+)\)", "typeof($1)");
+
             replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*get_Item\(([^,]+),\s*([^,)]+)(?:,\s*[^)]+)?\)", "$1[$2]");
             replaced = Replace(replaced, @"\b(?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)*set_Item\(([^,]+),\s*([^,]+),\s*([^,)]+)(?:,\s*[^)]+)?\);", "$1[$2] = $3;");
             replaced = Replace(replaced, @"\b((?:[A-Za-z_]\w*(?:<[^>()]*>)?\.)+)get_(\w+)\(\)", "$1$2");
@@ -1014,6 +1024,20 @@ internal static class Program
             });
 
             bodyLines.Add(imp.Shorten(replaced.TrimStart()));
+        }
+
+        for (var i = bodyLines.Count - 2; i >= 0; i--)
+        {
+            var mDef = Match(bodyLines[i], @"^(r\d+) = (typeof\([^;]+\));$");
+            if (!mDef.Success) continue;
+            var rName = mDef.Groups[1].Value;
+            var rExpr = mDef.Groups[2].Value;
+            var rx = new Regex($@"\b{Escape(rName)}\b");
+            if (rx.Matches(bodyLines[i + 1]).Count == 1 && !bodyLines.Skip(i + 2).Any(l => rx.IsMatch(l)))
+            {
+                bodyLines[i + 1] = rx.Replace(bodyLines[i + 1], rExpr);
+                bodyLines.RemoveAt(i);
+            }
         }
 
         result.AddRange(CfgStructurizer.Structurize(bodyLines, ind + "    "));
@@ -1062,9 +1086,18 @@ internal static class Program
         lines.Add($"{ind}{vis}{mods}{kind} {clsName}{gen}{(bases.Count > 0 ? " : " + string.Join(", ", bases) : string.Empty)}");
         lines.Add($"{ind}{{");
 
-        List<List<string>> sections = [];
+                List<List<string>> sections = [];
+        var typeFields = meta.GetFieldsOfType(td.Index);
+        var typeMethods = meta.GetMethodsOfType(td.Index);
+        var methodByName = typeMethods
+            .GroupBy(m => m.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
         List<string> fLines = [];
-        foreach (var f in meta.GetFieldsOfType(td.Index))
+        List<string> pLines = [];
+        HashSet<string> skipMethods = new(StringComparer.Ordinal);
+
+        foreach (var f in typeFields)
         {
             var dv = meta.GetFieldDefaultValue(f.Index);
             if (td.IsEnum)
@@ -1073,19 +1106,59 @@ internal static class Program
                     fLines.Add($"{inner}{f.Name} = {(dv != null ? FormatFieldValue(dv) : "0")},");
                 continue;
             }
+
+            var bfMatch = Match(f.Name, @"^<([^>]+)>k__BackingField$");
+            if (bfMatch.Success)
+            {
+                var propName = bfMatch.Groups[1].Value;
+                methodByName.TryGetValue($"get_{propName}", out var getter);
+                methodByName.TryGetValue($"set_{propName}", out var setter);
+
+                var mainAccessor = getter ?? setter;
+                if (mainAccessor != null)
+                {
+                    var propVis = AccessNames.GetValueOrDefault(mainAccessor.Flags & 7, "private ");
+                    var propStatic = mainAccessor.IsStatic ? "static " : string.Empty;
+                    var propType = imp.TypeName(meta.ResolveTypeName(f.TypeIndex));
+
+                    List<string> acc = [];
+                    if (getter != null)
+                    {
+                        var gVis = AccessNames.GetValueOrDefault(getter.Flags & 7, "private ");
+                        acc.Add(gVis != propVis ? $"{gVis}get;" : "get;");
+                        skipMethods.Add(getter.Name);
+                    }
+                    if (setter != null)
+                    {
+                        var sVis = AccessNames.GetValueOrDefault(setter.Flags & 7, "private ");
+                        acc.Add(sVis != propVis ? $"{sVis}set;" : "set;");
+                        skipMethods.Add(setter.Name);
+                    }
+
+                    var dvStrBf = dv != null ? $" = {FormatFieldValue(dv)};" : string.Empty;
+                    pLines.Add($"{inner}{propVis}{propStatic}{propType} {propName} {{ {string.Join(" ", acc)} }}{dvStrBf}");
+                    continue;
+                }
+            }
+
             var attrs = FieldAttrs(ctx, f);
             fLines.AddRange(RenderAttributes(ctx, imp, f.CustomAttributeIndex, inner));
             var dvStr = dv != null ? $" = {FormatFieldValue(dv)}" : string.Empty;
             fLines.Add($"{inner}{FieldModifiers(attrs)}{imp.TypeName(meta.ResolveTypeName(f.TypeIndex))} {f.Name}{dvStr};");
         }
         if (fLines.Count > 0) sections.Add(fLines);
+        if (pLines.Count > 0) sections.Add(pLines);
 
         var eLines = meta.GetEventsOfType(td.Index)
             .Select(e => $"{inner}event {imp.TypeName(meta.ResolveTypeName(e.TypeIndex))} {e.Name};").ToList();
         if (eLines.Count > 0) sections.Add(eLines);
 
-        foreach (var m in meta.GetMethodsOfType(td.Index))
+        foreach (var m in typeMethods)
+        {
+            if (skipMethods.Contains(m.Name)) continue;
             sections.Add(RenderMethod(ctx, imp, lifter, m, clsName, td.IsInterface, depth + 1));
+        }
+
 
         foreach (var nested in meta.GetNestedTypes(td.Index))
             sections.Add(RenderType(ctx, nested, depth + 1, imp, lifter));

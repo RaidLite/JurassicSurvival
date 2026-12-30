@@ -20,9 +20,8 @@ public sealed class LiftState
 
     public void Reset()
     {
-        var keep = new HashSet<string>(ArgMap.Values);
         Dictionary<string, string> newRegs = [];
-        foreach (var kv in Regs.Where(kv => kv.Key is "edi" or "esi" or "ebx" or "ebp" && keep.Contains(kv.Value)))
+        foreach (var kv in Regs.Where(kv => kv.Key is "edi" or "esi" or "ebx" or "ebp"))
             newRegs[kv.Key] = kv.Value;
 
         Regs = newRegs;

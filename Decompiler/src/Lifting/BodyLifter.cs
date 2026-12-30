@@ -262,10 +262,16 @@ public sealed class BodyLifter(DumpContext ctx)
                     {
                         st.Stack[slot.Value] = val;
                         var key = slot.Value + st.EspOffset;
-                        if (st.ExprTypes.ContainsKey(val) || st.ArgMap.ContainsValue(val))
+                        var isUnresolvedStack = val.StartsWith("[esp", StringComparison.Ordinal);
+                        var keepLocal = st.ExprTypes.ContainsKey(val)
+                                        || st.ArgMap.ContainsValue(val)
+                                        || (val.Length > 0 && !isUnresolvedStack && val != "?" && !RegAliases.ContainsKey(val));
+
+                        if (keepLocal)
                             st.Locals[key] = val;
                         else
                             st.Locals.Remove(key);
+
                     }
                     else if (dst.Contains('['))
                     {
@@ -290,11 +296,24 @@ public sealed class BodyLifter(DumpContext ctx)
                 var mem = MemPrefixRegex.Replace(src, string.Empty);
                 var picName = ResolvePicSlot(st, mem);
                 if (picName != null)
+                {
                     Assign(st, dst, picName);
+                }
+                else if (mem.Contains("esp", StringComparison.Ordinal))
+                {
+                    var stackVal = Describe(st, src);
+                    if (stackVal != mem)
+                        Assign(st, dst, stackVal);
+                    else
+                        Kill(st, dst);
+                }
                 else
+                {
                     Kill(st, dst);
+                }
                 return string.Empty;
             }
+
             case "xor" when baseReg == dst && dst == src:
                 Assign(st, dst, "0");
                 return string.Empty;
@@ -317,7 +336,7 @@ public sealed class BodyLifter(DumpContext ctx)
         var off = ctx.Elf.VaToOffset(va);
         if (!off.HasValue) return [$"    ; unmapped 0x{va:x8}"];
 
-        var size = (int)Math.Min(Math.Max((long)endVa - va, 1L), 0x10000L);
+        var size = (int)Math.Min(Math.Max((long)endVa - va, 1L), 0x80000L);
         var available = Math.Min(size, ctx.Elf.Data.Length - off.Value);
         var raw = new byte[available];
         Buffer.BlockCopy(ctx.Elf.Data, off.Value, raw, 0, available);
