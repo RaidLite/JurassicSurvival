@@ -38,6 +38,7 @@ public static class CfgStructurizer
                       || TryFoldSharedTailIf(nodes)
                       || MergeOrGotos(nodes)
                       || TryFoldDoWhile(nodes)
+                      || TryFoldIfElseIfElse(nodes)
                       || TryFoldIfElse(nodes)
                       || TryFoldIf(nodes)
                       || TryFoldTailMergedIf(nodes)
@@ -363,6 +364,64 @@ public static class CfgStructurizer
                 nodes.Insert(i, new DoWhileNode(m.Groups[1].Value, body));
                 return true;
             }
+        }
+        return false;
+    }
+    
+        private static bool TryFoldIfElseIfElse(List<Node> nodes)
+    {
+        for (var i = 0; i < nodes.Count - 2; i++)
+        {
+            if (nodes[i] is not Stmt { Text: var t1 } || nodes[i + 1] is not Stmt { Text: var t2 })
+                continue;
+
+            var m1 = IfGotoRegex.Match(t1);
+            var m2 = IfGotoRegex.Match(t2);
+            if (!m1.Success || !m2.Success) continue;
+
+            var cond1 = m1.Groups[1].Value;
+            var l1 = m1.Groups[2].Value;
+            var cond2 = m2.Groups[1].Value;
+            var l2 = m2.Groups[2].Value;
+            if (l1 == l2) continue;
+
+            var idx1 = FindLabel(nodes, i + 2, l1);
+            var idx2 = FindLabel(nodes, idx1 + 1, l2);
+            if (idx1 <= i + 2 || idx2 <= idx1 + 1) continue;
+
+            if (nodes[idx1 - 1] is not Stmt { Text: var j1 } ||
+                nodes[idx2 - 1] is not Stmt { Text: var j2 })
+                continue;
+
+            var mj1 = GotoOnlyRegex.Match(j1);
+            var mj2 = GotoOnlyRegex.Match(j2);
+            if (!mj1.Success || !mj2.Success) continue;
+
+            var lEnd = mj1.Groups[1].Value;
+            if (lEnd != mj2.Groups[1].Value || lEnd == l1 || lEnd == l2) continue;
+
+            var endIdx = FindLabel(nodes, idx2 + 1, lEnd);
+            if (endIdx <= idx2) continue;
+
+            var body0 = nodes.GetRange(i + 2, idx1 - i - 3);
+            var body1 = nodes.GetRange(idx1 + 1, idx2 - idx1 - 2);
+            var body2 = nodes.GetRange(idx2 + 1, endIdx - idx2 - 1);
+
+            if (HasLabel(body0) || HasGoto(body0) ||
+                HasLabel(body1) || HasGoto(body1) ||
+                HasLabel(body2) || HasGoto(body2) ||
+                CountGotosExcept(nodes, l1, i, endIdx) > 0 ||
+                CountGotosExcept(nodes, l2, i, endIdx) > 0)
+                continue;
+
+            var keepEnd = CountGotosExcept(nodes, lEnd, i, endIdx) > 0;
+            var elseIf = new IfNode(cond1, body1, body2.Count > 0 ? body2 : null);
+            var root = new IfNode(Negate(cond2), body0, [elseIf]);
+
+            nodes.RemoveRange(i, endIdx - i + 1);
+            nodes.Insert(i, root);
+            if (keepEnd) nodes.Insert(i + 1, new Stmt(lEnd + ":"));
+            return true;
         }
         return false;
     }

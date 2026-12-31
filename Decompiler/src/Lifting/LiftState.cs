@@ -17,7 +17,10 @@ public sealed class LiftState
     public bool IsVoid { get; init; }
     public bool HasFramePointer { get; init; }
     public Dictionary<string, int> ExprTypes { get; init; } = new();
+    public Dictionary<int, int> SavedArgSlots { get; } = new();
     public FloatRegTracker Floats { get; } = new();
+    public VirtualCallTracker VCalls { get; } = new();
+
     
     public void Reset()
     {
@@ -30,5 +33,7 @@ public sealed class LiftState
         Pushes.Clear();
         Cmp = null;
         Floats.FpuStack.Clear();
+        VCalls.Reset();
+
     }
 }

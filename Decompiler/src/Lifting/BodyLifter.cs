@@ -26,15 +26,17 @@ public sealed class BodyLifter(DumpContext ctx)
         {
             var disp = ParsePicDisp(mem, reg);
             if (!disp.HasValue) continue;
-
             var slotVa = unchecked((uint)(pBase + disp.Value));
             var direct = ResolveAddress(slotVa);
             if (direct != null) return direct;
-
             var deref = ctx.Elf.ReadU32(slotVa);
             if (deref is null or 0) continue;
             var resolved = ResolveAddress(deref.Value);
             if (resolved != null) return resolved;
+            var deref2 = ctx.Elf.ReadU32(deref.Value);
+            if (deref2 is null or 0) continue;
+            var resolved2 = ResolveAddress(deref2.Value);
+            if (resolved2 != null) return resolved2;
         }
 
         return null;
@@ -116,9 +118,11 @@ public sealed class BodyLifter(DumpContext ctx)
         if (!rdMatch.Success) return mem;
 
         var reg = rdMatch.Groups[1].Value;
-        var disp = rdMatch.Groups[2].Success && TryParseFlexInt(rdMatch.Groups[2].Value, out var dv)
-            ? (int)dv
+        var sign = rdMatch.Groups[2].Value == "-" ? -1 : 1;
+        var disp = rdMatch.Groups[3].Success && TryParseFlexInt(rdMatch.Groups[3].Value, out var dv)
+            ? sign * (int)dv
             : 0;
+
 
         if (reg == "esp")
         {
@@ -126,7 +130,11 @@ public sealed class BodyLifter(DumpContext ctx)
             if (st.Locals.TryGetValue(disp + st.EspOffset, out var locVal)) return locVal;
             var entryDisp = disp + st.EspOffset;
             if (entryDisp >= 4 && st.ArgMap.TryGetValue(entryDisp, out var espArg)) return espArg;
+            if (st.SavedArgSlots.TryGetValue(disp, out var savedEntry) &&
+                st.ArgMap.TryGetValue(savedEntry, out var savedArg))
+                return savedArg;
         }
+
         else if (st.HasFramePointer && reg is "ebp" or "ebp_old" && disp >= 8 && st.ArgMap.TryGetValue(disp - 4, out var ebpArg))
         {
             return ebpArg;
@@ -151,7 +159,10 @@ public sealed class BodyLifter(DumpContext ctx)
 
         if (baseVal == reg) return mem;
         if (baseVal.StartsWith('&') && disp == 0) return baseVal[1..];
-        return disp != 0 ? $"[{baseVal} + 0x{disp:x}]" : $"[{baseVal}]";
+        return disp > 0 ? $"[{baseVal} + 0x{disp:x}]"
+            : disp < 0 ? $"[{baseVal} - 0x{-disp:x}]"
+            : $"[{baseVal}]";
+
     }
 
     private uint? ResolveTargetRealVa(uint targetVa)
@@ -186,7 +197,14 @@ public sealed class BodyLifter(DumpContext ctx)
         }
 
         var rawArgs = CollectArgs(st, insns, idx);
+        if (!target.HasValue && st.VCalls.TryResolveCall(opStr, rawArgs, out var vName, out var vArgs))
+        {
+            name = vName;
+            rawArgs = vArgs;
+            isVoid = false;
+        }
         MethodDefinition? mDef = null;
+
         if (lookupVa.HasValue && ctx.MetaMethods.TryGetValue(lookupVa.Value, out var md1)) mDef = md1;
         else if (target.HasValue && ctx.MetaMethods.TryGetValue(target.Value, out var md2)) mDef = md2;
 
@@ -210,10 +228,9 @@ public sealed class BodyLifter(DumpContext ctx)
             st.Floats.KillCallerSaved();
 
         st.Cmp = null;
-
+        st.VCalls.OnHelperCall(name, rawArgs);
         var call = $"{name}({args})";
         if (isVoid) return $"{call};";
-
         st.RetN++;
         var ret = $"r{st.RetN}";
         st.Regs["eax"] = ret;
@@ -323,6 +340,7 @@ public sealed class BodyLifter(DumpContext ctx)
                     else
                         st.PicBases.Remove(dst);
                     Assign(st, dst, val);
+                    st.VCalls.OnMov(dst, src, null, StackSlot(src));
                 }
                 else if (baseReg != null)
                 {
@@ -338,13 +356,17 @@ public sealed class BodyLifter(DumpContext ctx)
                     if (slot.HasValue)
                     {
                         st.Stack[slot.Value] = val;
+                        st.VCalls.OnMov(dst, src, slot.Value, null);
+
                         var key = slot.Value + st.EspOffset;
                         var isUnresolvedStack = val.StartsWith("[esp", StringComparison.Ordinal);
                         var keepLocal = val.Length > 0 && !isUnresolvedStack && val != "?";
                         if (keepLocal)
+                        {
                             st.Locals[key] = val;
-
-
+                            if (val == "this")
+                                st.SavedArgSlots[slot.Value] = 4;
+                        }
                     }
                     else if (dst.Contains('['))
                     {
@@ -379,10 +401,12 @@ public sealed class BodyLifter(DumpContext ctx)
                         Assign(st, dst, stackVal);
                     else
                         Kill(st, dst);
+                    st.VCalls.OnLea(dst, mem, null);
                 }
                 else
                 {
                     Kill(st, dst);
+                    st.VCalls.OnLea(dst, mem, null);
                 }
                 return string.Empty;
             }
@@ -449,6 +473,9 @@ public sealed class BodyLifter(DumpContext ctx)
             HasFramePointer = hasFp
         };
 
+        Dictionary<uint, int> labelEsp = [];
+        int? prologueEsp = null;
+
         List<string> lines = [];
         for (var idx = 0; idx < insns.Count; idx++)
         {
@@ -457,7 +484,12 @@ public sealed class BodyLifter(DumpContext ctx)
             {
                 lines.Add($"{lbl}:");
                 st.Reset();
+                if (labelEsp.TryGetValue(insn.Address, out var savedEsp))
+                    st.EspOffset = savedEsp;
+                else if (prologueEsp.HasValue)
+                    st.EspOffset = prologueEsp.Value;
             }
+
 
             var mn = insn.Mnemonic;
             var opStr = insn.OpStr;
@@ -505,6 +537,12 @@ public sealed class BodyLifter(DumpContext ctx)
                         opStr = pn;
                     else if (mn == "call") opStr = $"sub_{t:X8}";
                 }
+
+            if (!prologueEsp.HasValue && (mn == "call" || mn.StartsWith('j')))
+                prologueEsp = st.EspOffset;
+
+            if (target.HasValue && localTargets.ContainsKey(target.Value) && !labelEsp.ContainsKey(target.Value))
+                labelEsp[target.Value] = st.EspOffset;
 
             var lifted = Step(st, insns, idx, opStr, target);
             if (!string.IsNullOrEmpty(lifted)) lines.Add($"    {lifted}");

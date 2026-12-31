@@ -148,13 +148,12 @@ internal static class Program
     public static readonly Regex MemPrefixRegex = new(@"\b(?:byte|word|dword|qword|xmmword|tbyte) ptr ", Compiled);
     public static readonly Regex ImmRegex = new(@"^-?(?:0x[0-9a-fA-F]+|\d+)$", Compiled);
     public static readonly Regex AbsMemRegex = new(@"^\[(0x[0-9a-fA-F]+)]$", Compiled);
-    public static readonly Regex RegDispRegex = new(@"^\[(\w+)(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?]$", Compiled);
+    public static readonly Regex RegDispRegex = new(@"^\[(\w+)(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?]$", Compiled);
     public static readonly Regex TypeChainRegex = new(@"\b((?:[A-Za-z_]\w*\.)+)([A-Za-z_]\w*)", Compiled);
     public static readonly Regex GenericArityRegex = new(@"`\d+", Compiled);
     private static readonly Regex StackRegex = new(@"^\[esp(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?]$", Compiled);
     private static readonly Regex SanitizeRegex = new(@"[<>:\""/\\|?*\x00-\x1f`]", Compiled);
     private static readonly Regex NewObjRegex = new(@"^(r\d+) = il2cpp_codegen_object_new\((.+)\);$", Compiled);
-    private static readonly Regex ReturnAssignRegex = new(@"^(\s*)(r\d+) = (.*)$", Compiled);
     private static readonly Regex GotoLocRegex = new(@"\bgoto (loc_\d+)\b", Compiled);
     private static readonly Regex BaseCtorRegex = new(@"^(\s*)(?:(?:MonoBehaviour|ScriptableObject|Component|Behaviour|Object)\.ctor\((?:this(?:, 0)?)?\)|[A-Za-z_]\w*\.ctor\(this(?:, 0)?\));$", Compiled);
     private static readonly Regex MangledMethodSuffixRegex = new(@"_m\d+(?:_gshared)?$", Compiled);
@@ -504,7 +503,8 @@ internal static class Program
     public static int? ParsePicDisp(string opStr, string? picReg)
     {
         if (string.IsNullOrEmpty(picReg) || !opStr.Contains('[')) return null;
-        var m = Match(opStr, $@"\[{Escape(picReg)}(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?]");
+        var m = Match(opStr, $@"\[{Escape(picReg)}(?:_old)?(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?]");
+
         if (!m.Success) return null;
         if (!m.Groups[1].Success) return 0;
         var sign = m.Groups[1].Value == "+" ? 1 : -1;
@@ -559,6 +559,7 @@ internal static class Program
     {
         if (!RegAliases.TryGetValue(operand.Trim(), out var baseReg)) return;
         st.Regs.Remove(baseReg);
+        st.VCalls.KillReg(baseReg);
         var rx = new Regex($@"\b{Escape(baseReg)}\b");
         var repl = $"{baseReg}_old";
         foreach (var k in st.Regs.Keys.ToList()) st.Regs[k] = rx.Replace(st.Regs[k], repl);
@@ -725,6 +726,14 @@ internal static class Program
         var exprTypes = td != null
             ? new Dictionary<string, int> { ["this"] = td.ByvalTypeIndex }
             : new();
+
+        foreach (var p in meta.GetParametersOfMethod(m.Index))
+        {
+            var pName = string.IsNullOrEmpty(p.Name) ? $"arg{p.Index}" : p.Name;
+            if (p.TypeIndex >= 0)
+                exprTypes[pName] = p.TypeIndex;
+        }
+
         var isVoid = ctx.VoidVas.Contains(va.Value);
         var lines = lifter.Lift(va.Value, endVa, argMap, exprTypes, isVoid);
 
@@ -756,7 +765,7 @@ internal static class Program
             if (IsMatch(s, @"^(?:ebx|edi|esi)\.(?:field_[0-9a-fA-F]+)\s*=\s*1;$")) continue;
 
             if (i + 2 < lines.Count &&
-                (s.Contains("+ 0xb2]") || s.Contains("+ 0xaa]") || s.Contains(".field_b2]") || s.Contains(".field_aa]")) &&
+                (s.Contains("+ 0xb2]") || s.Contains("+ 0xb1]") || s.Contains("+ 0xaa]") || s.Contains(".field_b2]") || s.Contains(".field_b1]") || s.Contains(".field_aa]")) &&
                 lines[i + 1].Trim().StartsWith("if (", Ordinal) && lines[i + 1].Contains(" goto ") &&
                 lines[i + 2].Contains("il2cpp_runtime_class_init("))
             {
@@ -764,7 +773,7 @@ internal static class Program
                 continue;
             }
             
-            if (s.Contains("+ 0xb2]") || s.Contains("+ 0xaa]"))
+            if (s.Contains("+ 0xb2]") || s.Contains("+ 0xb1]") || s.Contains("+ 0xaa]"))
             {
                 continue;
             }
@@ -784,7 +793,7 @@ internal static class Program
             }
 
             if (i + 4 < lines.Count &&
-                (s.Contains("+ 0xb2]") || s.Contains("+ 0xaa]")) &&
+                (s.Contains("+ 0xb2]") || s.Contains("+ 0xb1]") || s.Contains("+ 0xaa]")) &&
                 lines[i + 1].Trim().StartsWith("goto loc_", Ordinal) &&
                 lines[i + 2].Trim().StartsWith("loc_", Ordinal) && lines[i + 2].Trim().EndsWith(':') &&
                 lines[i + 3].Contains("il2cpp_runtime_class_init("))
@@ -804,7 +813,7 @@ internal static class Program
                 continue;
             }
 
-            if (s.StartsWith("il2cpp_throw("))
+            if (s.Contains("il2cpp_throw("))
             {
                 skipUntilLabel = true;
                 continue;
@@ -820,8 +829,11 @@ internal static class Program
                 continue;
             }
 
+            if (s.StartsWith("if (", Ordinal) && s.Contains("+ 0xac]")) continue;
+            if (s.StartsWith("if (", Ordinal) && s.Contains("*4 - 4]")) continue;
             if (s.StartsWith("if ([edx + ") && s.Contains("*8]")) continue;
             if (s.StartsWith("if ([") && s.Contains("*8] == ")) continue;
+
             if (s.Contains("il2cpp_type_init(")) continue;
             if (s.Contains("il2cpp_interface_lookup(")) continue;
             if (s.Contains("il2cpp_interface_method_lookup(")) continue;
@@ -948,6 +960,32 @@ internal static class Program
         var thisFieldMap = BuildFieldMap(ctx, td);
 
         List<string> bodyLines = [];
+        
+        HashSet<string> thisAliases = [];
+        if (td != null && thisFieldMap.Count > 0)
+        {
+            Dictionary<string, HashSet<int>> localOffs = [];
+            foreach (var ln in cleaned)
+            {
+                foreach (Match lm in Matches(ln, @"\[esp \+ 0x([0-9a-fA-F]+)\](?:\s*\+\s*0x([0-9a-fA-F]+))?"))
+                {
+                    if (!lm.Groups[2].Success) continue;
+                    var key = "local_" + lm.Groups[1].Value;
+                    var off = Convert.ToInt32(lm.Groups[2].Value, 16);
+                    if (!localOffs.TryGetValue(key, out var set))
+                        localOffs[key] = set = [];
+                    set.Add(off);
+                }
+            }
+            foreach (var (k, offs) in localOffs)
+            {
+                var hits = offs.Count(o => thisFieldMap.ContainsKey(o));
+                if (hits >= 1 && hits == offs.Count && offs.Any(o => o >= 0x40))
+                    thisAliases.Add(k);
+            }
+        }
+
+        
         foreach (var ln in cleaned)
         {
             var trimmed = ln.Trim();
@@ -955,12 +993,14 @@ internal static class Program
                 continue;
 
             var replaced = ln.Replace("0xffffffff", "-1", OrdinalIgnoreCase);
-            replaced = Replace(replaced, @"<([^>]+)>k__BackingField", "$1");
+            replaced = Replace(replaced, "<([^>]+)>k__BackingField", "$1");
             replaced = BaseCtorRegex.Replace(replaced, "$1base();");
             replaced = Replace(replaced, @"\bil2cpp_codegen_object_new\(\[([^\]]+)\]\)", "new $1()");
             replaced = Replace(replaced, @"\bil2cpp_array_new_specific\(\[([^\]]+)\],\s*([^)]+)\)", "new $1[$2]");
-
             replaced = Replace(replaced, @"\[esp \+ 0x([0-9a-fA-F]+)\]", "local_$1");
+            foreach (var alias in thisAliases)
+                replaced = Replace(replaced, $@"\b{Escape(alias)}\b", "this");
+
             replaced = Replace(replaced, @"\(\*\[\w+ \+ \w+\*8 \+ 0x([0-9a-fA-F]+)\]\)\((.*)\);", "icall_$1($2);");
             replaced = Replace(replaced, @"\bthis \+ 0x([0-9a-fA-F]+)\b", match =>
             {
@@ -968,29 +1008,32 @@ internal static class Program
                 return thisFieldMap.TryGetValue(off, out var fi) ? $"this.{fi.Name}" : $"this.field_{match.Groups[1].Value}";
             });
 
-            for (var pass = 0; pass < 3; pass++)
-                replaced = Replace(replaced, @"\[([^\[\]]+) \+ 0x([0-9a-fA-F]+)\]", "$1.field_$2");
-
-            replaced = Replace(replaced, @"\[([A-Za-z_][\w\.]*\.field_[0-9a-fA-F]+)\]", "$1");
             replaced = Replace(replaced, @"\[\[\[([^\]]+)\] \+ 0x50\]\]", "$1.static_fields");
+            replaced = Replace(replaced, @"\[\[([^\]]+)\] \+ 0x50\]", "$1.static_fields");
+
             replaced = Replace(replaced,
                 @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\(\1(?:,\s*(.*?))?,\s*\[\[\1\] \+ 0x[0-9a-fA-F]+\]\);",
                 match => match.Groups[3].Success
                     ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
                     : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
-            
+
             replaced = Replace(replaced,
                 @"\(\*\[\[([^\]]+)\] \+ 0x([0-9a-fA-F]+)\]\)\((?:\1(?:,\s*([^)]*))?)?\);",
                 match => match.Groups[3].Success && match.Groups[3].Value.Length > 0
                     ? $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}({match.Groups[3].Value});"
                     : $"{match.Groups[1].Value}.vcall_{match.Groups[2].Value}();");
 
-            
+            for (var pass = 0; pass < 3; pass++)
+                replaced = Replace(replaced, @"\[([^\[\]]+) \+ 0x([0-9a-fA-F]+)\]", "$1.field_$2");
+
+            replaced = Replace(replaced, @"\[([A-Za-z_][\w\.]*\.field_[0-9a-fA-F]+)\]", "$1");
+            replaced = Replace(replaced, @"\b([A-Za-z_][\w\.]*)\.field_50\b", "$1.static_fields");
             replaced = Replace(replaced,
                 @"(\b[A-Za-z_][\w\.]*\.)([A-Za-z_]\w*)<object>\(([^;]*?),\s*\[[A-Za-z_<>][\w\.<>, ]*::\2<([^>]+)>\([^\]]*\)\]\)",
                 "$1$2<$4>($3)");
 
             replaced = Replace(replaced, @",\s*\[[A-Za-z_<>][\w\.<>, ]*::[A-Za-z_\.]\w*\([^\]]*\)\](?=\))", string.Empty);
+            replaced = Replace(replaced, @"(<[^>()]*>\.\w+\([^;]*),\s*\[\[(?:ebx|esi|edi|ebp)(?:_old)?\s*[+-]\s*0x[0-9a-fA-F]+\]\](?=\))", "$1");
             replaced = Replace(replaced, @"\[(""[^""]*"")\]", "$1");
             replaced = Replace(replaced, @"\bnew \[([A-Za-z_<>\w., ]+)\]\(", "new $1(");
             replaced = Replace(replaced, @"(?<=[=!<>]=?\s*|\(|,\s*)\[([A-Za-z_][\w<>\.,]*)\](?=[\s;,\)])", "$1");
